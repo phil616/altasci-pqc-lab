@@ -13,7 +13,8 @@ mkdir -p -- "$base"
 work=$(mktemp -d "$base/run.XXXXXXXX")
 mkdir -m 700 "$work/root" "$work/online" "$work/pki"
 pki=$work/pki
-root_pid= online_pid=
+root_pid=''
+online_pid=''
 
 cleanup() {
   for pid in "$root_pid" "$online_pid"; do
