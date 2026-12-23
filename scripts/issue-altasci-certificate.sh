@@ -5,8 +5,11 @@ umask 077
 export LC_ALL=C
 
 usage() {
-  printf '用法: bash %s [--check]\n' "${0##*/}"
-  printf '%s\n' '--check 只检查本机工具、OpenBao 和 HTTPS/mTLS 信任材料，无需登录。'
+  printf '用法: bash %s [--check] [--output-dir DIR] [--openssl PATH]\n' "${0##*/}"
+  printf '%s\n' \
+    '  --check           检查本机工具、OpenBao 和 HTTPS/mTLS 信任材料，无需登录。' \
+    '  --output-dir DIR  保存签发材料的父目录，也可设置 ALTASCI_OUTPUT_DIR。' \
+    '  --openssl PATH    使用指定的 OpenSSL 二进制，也可设置 OPENSSL_BIN。'
 }
 
 die() {
@@ -14,22 +17,40 @@ die() {
   exit 1
 }
 
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-  --check|'') [[ $# -le 1 ]] || die '请使用 --help 查看用法。' ;;
-  *) die '请使用 --help 查看用法。' ;;
-esac
+check_only=false
+openssl_bin=${OPENSSL_BIN:-openssl}
+output_base=${ALTASCI_OUTPUT_DIR:-}
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --check) check_only=true; shift ;;
+    --openssl|--output-dir)
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 需要一个路径。"
+      if [[ "$1" == --openssl ]]; then
+        openssl_bin=$2
+      else
+        output_base=$2
+      fi
+      shift 2
+      ;;
+    *) die "未知选项 $1。请使用 --help 查看用法。" ;;
+  esac
+done
 
-for tool in curl jq openssl sha256sum date mktemp cmp sed stat; do
+for tool in curl jq sha256sum date mktemp cmp sed stat; do
   command -v "$tool" >/dev/null || die "缺少工具 $tool。"
 done
-openssl_version=$(openssl version)
+if [[ "$openssl_bin" != */* ]]; then
+  openssl_bin=$(type -P -- "$openssl_bin") || die '找不到 OpenSSL。请用 --openssl 指定二进制路径。'
+fi
+[[ -f "$openssl_bin" && -x "$openssl_bin" ]] || die "OpenSSL 路径不可执行 $openssl_bin"
+openssl_version=$("$openssl_bin" version) || die "无法运行 OpenSSL $openssl_bin"
 if ! [[ "$openssl_version" =~ ^OpenSSL\ ([0-9]+)\.([0-9]+)\.([0-9]+)[[:space:]] ]] ||
    ! (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 5) )); then
-  die "需要 OpenSSL 3.5 或更高版本，已找到 $openssl_version"
+  die "需要 OpenSSL 3.5 或更高版本，当前 $openssl_bin 为 $openssl_version。请用 --openssl 指定可用版本。"
 fi
-algorithms=$(openssl list -signature-algorithms)
-[[ "$algorithms" == *ML-DSA-87* ]] || die '当前 OpenSSL provider 未提供 ML-DSA-87。'
+algorithms=$("$openssl_bin" list -signature-algorithms) || die "无法读取 OpenSSL 的签名算法 $openssl_bin"
+[[ "$algorithms" == *ML-DSA-87* ]] || die "OpenSSL $openssl_bin 的 provider 未提供 ML-DSA-87。"
 
 bao_bin=${BAO_BIN:-"$HOME/.local/share/openbao-pqc-tools/bao-2.7.4"}
 if [[ -z "${BAO_BIN:-}" && ! -x "$bao_bin" ]]; then
@@ -37,11 +58,10 @@ if [[ -z "${BAO_BIN:-}" && ! -x "$bao_bin" ]]; then
 fi
 bao_version=$("$bao_bin" version) || die "无法执行 OpenBao CLI $bao_bin"
 [[ "$bao_version" == 'OpenBao v2.7.4 '* ]] || die "需要已验收的 OpenBao CLI v2.7.4，已找到 $bao_version"
-printf '%s\n%s\n' "$openssl_version" "$bao_version"
+printf '%s (%s)\n%s\n' "$openssl_version" "$openssl_bin" "$bao_version"
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 trust_dir=${ALTASCI_TRUST_DIR:-"$repo/artifacts/altasci-pqc"}
-output_base=${ALTASCI_OUTPUT_DIR:-"$HOME/.local/state/altasci-pqc/issued"}
 address=https://secret.internal.altasci.com
 cluster=942150e9-70b7-26ff-f142-6c1884ae1bda
 published=http://pki.internal.altasci.com/altasci-pqc
@@ -62,7 +82,7 @@ work=$(mktemp -d)
 mkdir -- "$work/empty-capath"
 http=(curl -qsS --connect-timeout 8 --max-time 25)
 bao_http=("${http[@]}" --noproxy '*' --proto '=https' --cacert "$work/management.pem" --capath "$work/empty-capath")
-verify=(openssl verify -x509_strict -no-CApath -no-CAstore)
+verify=("$openssl_bin" verify -x509_strict -no-CApath -no-CAstore)
 unset password auth token
 out=
 sign_attempted=false
@@ -93,9 +113,9 @@ trap 'exit 143' TERM
 
 pinned_cert() {
   local source=$1 format=$2 pin=$3 target=$4 actual
-  actual=$(openssl x509 -inform "$format" -in "$source" -outform DER 2>/dev/null | sha256sum) || return 1
+  actual=$("$openssl_bin" x509 -inform "$format" -in "$source" -outform DER 2>/dev/null | sha256sum) || return 1
   [[ "${actual%% *}" == "$pin" ]] || return 1
-  openssl x509 -inform "$format" -in "$source" -out "$target"
+  "$openssl_bin" x509 -inform "$format" -in "$source" -out "$target"
 }
 
 load_trust() {
@@ -151,14 +171,14 @@ check_crl() {
   local name=$1 signer=$2 check now date_value field
   "${http[@]}" --fail --noproxy '*' "$published/$name.crl" -o "$work/online.der" ||
     die "无法从内网静态站取得 $name.crl。"
-  openssl crl -inform DER -in "$work/online.der" -out "$work/$name-crl.pem" ||
+  "$openssl_bin" crl -inform DER -in "$work/online.der" -out "$work/$name-crl.pem" ||
     die "$name.crl 的 DER 格式无效。"
-  check=$(openssl crl -in "$work/$name-crl.pem" -CAfile "$signer" -verify -noout 2>&1) ||
+  check=$("$openssl_bin" crl -in "$work/$name-crl.pem" -CAfile "$signer" -verify -noout 2>&1) ||
     die "$name.crl 签名验证失败。"
   [[ "$check" == 'verify OK' ]] || die "$name.crl 签名验证失败。"
   now=$(date -u +%s)
   for field in lastupdate nextupdate; do
-    date_value=$(openssl crl -in "$work/$name-crl.pem" -noout "-$field")
+    date_value=$("$openssl_bin" crl -in "$work/$name-crl.pem" -noout "-$field")
     date_value=$(date -u -d "${date_value#*=}" +%s) || die "$name.crl 缺少有效更新时间。"
     if [[ "$field" == lastupdate ]]; then
       (( date_value <= now )) || die "$name.crl 尚未生效，请检查时间同步。"
@@ -180,7 +200,7 @@ check_issuer() {
   cat "$work/root-v3-crl.pem" "$work/$ca-v3-crl.pem" > "$work/$ca-crls.pem"
 }
 
-if [[ "${1:-}" == --check ]]; then
+if [[ "$check_only" == true ]]; then
   load_trust management root https mtls
 else
   [[ -t 0 && -t 2 ]] || die '交互签发需要终端。'
@@ -201,7 +221,7 @@ jq -e --arg cluster "$cluster" \
   <<<"$health" >/dev/null || die 'OpenBao 版本、集群 ID 或运行状态与生产 v3 不符。'
 "${verify[@]}" -check_ss_sig -CAfile "$work/root.pem" "$work/root.pem" || die '业务根证书验证失败。'
 check_crl root-v3 "$work/root.pem"
-if [[ "${1:-}" == --check ]]; then
+if [[ "$check_only" == true ]]; then
   check_issuer https
   check_issuer mtls
   printf 'OpenBao 集群、业务根、两个 TLS 签发者及已发布 CRL 均已验证。\n'
@@ -256,12 +276,23 @@ esac
 if (( seconds <= 120 )); then
   printf '这张证书有效期很短。请确认 CA 管理员已应用短 TTL 角色更新。\n' >&2
 fi
-issuer_end=$(openssl x509 -in "$work/$ca.pem" -noout -enddate)
+issuer_end=$("$openssl_bin" x509 -in "$work/$ca.pem" -noout -enddate)
 issuer_end=$(date -u -d "${issuer_end#*=}" +%s)
 (( $(date -u +%s) + seconds < issuer_end )) || die '所请求的到期时间须早于中间 CA 的到期时间。'
 
 username="pki-$ca-operator"
 role="altasci-pqc-$ca-v3/cel/sign/approved-$profile"
+if [[ -z "$output_base" ]]; then
+  default_output="$HOME/.local/state/altasci-pqc/issued"
+  IFS= read -r -p "保存目录 [$default_output] " output_base
+  output_base=${output_base:-$default_output}
+fi
+case "$output_base" in
+  \~) output_base=$HOME ;;
+  \~/*) output_base="$HOME/${output_base:2}" ;;
+  /*) ;;
+  *) output_base="$PWD/$output_base" ;;
+esac
 printf '用途 %s\nSAN %s\n有效期 %s（%s 秒）\n账号 %s\n输出目录 %s\n' \
   "$profile" "$expected_san" "$duration" "$seconds" "$username" "$output_base"
 printf '脚本会在此机器生成未加密的 ML-DSA-87 私钥，权限为 0600。\n' >&2
@@ -271,12 +302,12 @@ IFS= read -r -p '确认已核对申请并签发？[y/N] ' answer
 mkdir -p -- "$output_base"
 out=$(mktemp -d "$output_base/$profile.XXXXXXXX")
 [[ "$(stat -c '%a' -- "$out")" == 700 ]] || die '输出目录不支持 0700 权限。请改用 Linux 本地文件系统。'
-openssl req -new -newkey ML-DSA-87 -noenc -keyout "$out/leaf.key" -out "$out/leaf.csr" \
+"$openssl_bin" req -new -newkey ML-DSA-87 -noenc -keyout "$out/leaf.key" -out "$out/leaf.csr" \
   -subj '/O=AltasCI Inc' -addext "subjectAltName=$csr_san"
 chmod 0600 -- "$out/leaf.key"
 [[ "$(stat -c '%a' -- "$out/leaf.key")" == 600 ]] || die '私钥权限无法设为 0600。'
-openssl req -in "$out/leaf.csr" -verify -noout
-openssl req -in "$out/leaf.csr" -noout -pubkey > "$work/csr.pub"
+"$openssl_bin" req -in "$out/leaf.csr" -verify -noout
+"$openssl_bin" req -in "$out/leaf.csr" -noout -pubkey > "$work/csr.pub"
 
 IFS= read -rs -p "OpenBao 账号 $username 的密码: " password
 printf '\n' >&2
@@ -305,23 +336,23 @@ serial=$(jq -er '.data.serial_number | strings | select(test("^[0-9a-fA-F]{2}(:[
   "$work/response.json") || die '签发响应缺少有效序列号。'
 printf 'OpenBao 已返回序列号 %s，正在核验。\n' "$serial"
 
-openssl x509 -in "$work/leaf.pem" -noout -pubkey > "$work/leaf.pub"
+"$openssl_bin" x509 -in "$work/leaf.pem" -noout -pubkey > "$work/leaf.pub"
 cmp -s "$work/csr.pub" "$work/leaf.pub" || die '证书公钥与 CSR 不一致。'
-openssl_serial=$(openssl x509 -in "$work/leaf.pem" -noout -serial)
+openssl_serial=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -serial)
 serial=${serial,,}
 [[ "${openssl_serial,,}" == "serial=${serial//:/}" ]] || die '证书序列号与签发响应不一致。'
 verified_chain=$("${verify[@]}" -show_chain -purpose "$purpose" -CAfile "$work/root.pem" -untrusted "$work/$ca.pem" \
   -crl_check_all -CRLfile "$work/$ca-crls.pem" "$work/leaf.pem") || die '叶证书链或吊销状态验证失败。'
 [[ "$verified_chain" == *$'\ndepth=2: '* ]] || die '证书链中缺少指定的中间 CA。'
-san_value=$(openssl x509 -in "$work/leaf.pem" -noout -ext subjectAltName | sed '1d; s/^[[:space:]]*//')
-eku_value=$(openssl x509 -in "$work/leaf.pem" -noout -ext extendedKeyUsage | sed '1d; s/^[[:space:]]*//')
+san_value=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -ext subjectAltName | sed '1d; s/^[[:space:]]*//')
+eku_value=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -ext extendedKeyUsage | sed '1d; s/^[[:space:]]*//')
 [[ "$san_value" == "$expected_san" && "$eku_value" == "$eku" ]] || die '签发的 SAN 或 EKU 与申请不一致。'
-key_usage=$(openssl x509 -in "$work/leaf.pem" -noout -ext keyUsage | sed '1d; s/^[[:space:]]*//')
-leaf_text=$(openssl x509 -in "$work/leaf.pem" -noout -text)
+key_usage=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -ext keyUsage | sed '1d; s/^[[:space:]]*//')
+leaf_text=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -text)
 [[ "$key_usage" == 'Digital Signature' && "$leaf_text" == *'Signature Algorithm: ML-DSA-87'* &&
    "$leaf_text" == *'CA:FALSE'* ]] || die '叶证书密钥用途、签名算法或 CA 约束不符合预期。'
-not_before=$(openssl x509 -in "$work/leaf.pem" -noout -startdate)
-not_after=$(openssl x509 -in "$work/leaf.pem" -noout -enddate)
+not_before=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -startdate)
+not_after=$("$openssl_bin" x509 -in "$work/leaf.pem" -noout -enddate)
 start=$(date -u -d "${not_before#*=}" +%s)
 end=$(date -u -d "${not_after#*=}" +%s)
 (( end - start == seconds && end < issuer_end )) || die '证书实际有效期与申请不一致。'
