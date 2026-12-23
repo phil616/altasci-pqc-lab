@@ -6,7 +6,7 @@
 
 | 遇到的情况 | 按哪一节操作 | 完成后应看到 |
 | --- | --- | --- |
-| Nginx 新增内网 HTTPS 域名 | [签发和交付证书](#签发和交付证书)，选择 `https` | 域名写入 DNS SAN，证书用途为 `serverAuth`，应用拿到新证书与中间链 |
+| Nginx 新增内网 HTTPS 域名 | [交互式签发](#交互式签发)，选择 HTTPS 服务端 | 域名写入 DNS SAN，证书用途为 `serverAuth`，应用拿到新证书与中间链 |
 | 两个服务通过 stunnel 双向认证 | [为 mTLS 两端签证书](#为-mtls-两端签证书) | 服务端和客户端各自的证书、私钥和用途匹配，两端建立经过身份校验的会话 |
 | 证书即将到期或需要换私钥 | [到期续签和换钥](#到期续签和换钥) | 新证书有新的序列号，应用已经切换到新证书和对应私钥 |
 | 证书归属不明或私钥泄露 | [查询、吊销和刷新 CRL](#查询吊销和刷新-crl)，再[从客户端验证吊销](#从客户端验证吊销) | 吊销记录已保存，新 CRL 已发布，客户端显示 `certificate revoked` |
@@ -60,6 +60,24 @@ SUMS
 | 通用 CA | `pki-general-operator` | 备用 | 有明确用途时由 CA 管理员建立签发角色 |
 
 运维人员负责本挂载的签发、查询、按序列号吊销和 CRL 刷新。CA 管理员负责根及中间 CA、账号、权限、模板和恢复。各运维账号通过 `altasci-pqc-ops-v3` 登录，常规登录令牌初始有效期为 1 小时。
+
+## 交互式签发
+
+在能访问内网 OpenBao 和 CRL 发布点的受信 Linux 或 Debian WSL 主机上，从仓库根目录运行。首次接手可先执行 `--check`，确认本机工具、生产集群及两条签发链可用。
+
+```bash
+bash scripts/issue-altasci-certificate.sh --check
+bash scripts/issue-altasci-certificate.sh
+```
+
+1. 选择 HTTPS 服务端、mTLS 服务端或 mTLS 客户端，按工单填写 SAN。多个 DNS 名称用空格分隔。mTLS 客户端也可填一个 `spiffe://altasci.com/team/worker` 格式的 URI。
+2. 填写有效期，例如 `30d` 或 `24h`，必须严格短于 365 天。默认值依次为 30 天、7 天和 24 小时。核对汇总并输入 `y`。
+3. 脚本在当前机器生成 ML-DSA-87 私钥和 CSR，再隐藏输入对应岗位账号的密码。密码只用于本次登录，脚本退出时尝试注销临时会话。账号使用[上表](#选账号和签发角色)中的名称。
+4. 看到“证书已验证并保存”后，从打印的目录取用 `fullchain.pem` 和配对的 `leaf.key`。目录默认位于 `~/.local/state/altasci-pqc/issued/`，同时保留 `leaf.csr`、`leaf.pem`、`issuer.pem`、`root.pem`、`crls.pem` 和签发记录 `issuance.json`。部署时按客户端配置分发业务信任根及 CRL。输出中的 CRL 是签发时的快照，部署端仍需更新 CRL。私钥只交给获授权的部署方。若应用方自行保管私钥并提交 CSR，按[手动流程](#签发和交付证书)签发。
+
+脚本优先使用 `artifacts/altasci-pqc/` 下与生产指纹一致的证书。材料缺失或指纹不符时，从 GitHub 下载公开 ZIP，失败或包内证书核验失败则尝试 CNB。安装 `unzip` 后可直接从新检出的仓库运行。脚本分别核对 RSA 管理端根与后量子业务根的固定 SHA-256 指纹，使用本次从内网取得的 CRL 校验证书链。可用 `BAO_BIN` 指定 OpenBao CLI，用 `ALTASCI_TRUST_DIR` 指定同布局的本地信任目录，用 `ALTASCI_OUTPUT_DIR` 指定支持 Linux 文件权限的输出目录。[公开证书包来源](https://github.com/phil616/altasci-trust-certs) · [CNB 发布页](https://cnb.cool/altasci/altasci-trust-certs/-/releases)
+
+若签发请求发出后失败，脚本保留本次 CSR 和私钥，并提示该目录尚未验收。先从 OpenBao 核对该工单对应的签发记录，再决定是否重试。脚本限定当前生产 v3 集群和 OpenBao 2.7.4，版本升级或轮换 CA 时按[版本核对说明](AGENTS.md#版本敏感的核对项)复验并更新脚本。
 
 ## 签发和交付证书
 

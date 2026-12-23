@@ -3,6 +3,7 @@
 本仓库用于 AltasCI Inc 的生产后量子 CA 重建。先盘点并退役旧 CA，再在同一个 OpenBao Server 内建立一张 25 年根证书和三张 10 年中间 CA 证书。三个中间分别用于 mTLS、HTTPS 和通用证书，签发权限按用途划分。
 
 - [OPERATIONS.md](OPERATIONS.md) 是值班入口，涵盖新工作目录准备、HTTPS 和 mTLS 签发、续签、吊销、CRL 回读及定期维护。
+- [交互式签发](OPERATIONS.md#交互式签发)使用 `bash scripts/issue-altasci-certificate.sh` 生成 CSR、登录签发并验证证书链。
 <!-- - [OPERATOR-SETUP.md](OPERATOR-SETUP.md) 逐步说明如何用 Web UI 创建独立运维账号并验收权限。 -->
 - [TASK.md](TASK.md) 保存重建步骤、验收证据和待落实事项。
 - [AGENTS.md](AGENTS.md) 记录运维人员与智能体的协作方式，以及 OpenBao 版本和行为的核对来源。
